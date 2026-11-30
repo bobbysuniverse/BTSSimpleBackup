@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace BTSSimpleBackup;
 
-/// <summary>The one window: pick a drive, pick folders, pick a day, press Save.</summary>
+/// <summary>The one window: pick a drive (USB or network), pick folders, pick a day, press Save.</summary>
 internal sealed class MainForm : Form
 {
     private sealed record FolderItem(string Name, string Path, bool Custom)
@@ -15,7 +15,7 @@ internal sealed class MainForm : Form
 
     private readonly Label _statusLabel = new() { AutoSize = true, MaximumSize = new Size(640, 0), Font = new Font("Segoe UI", 11f, FontStyle.Bold) };
     private readonly Label _scheduleLabel = new() { AutoSize = true, MaximumSize = new Size(640, 0) };
-    private readonly ComboBox _driveCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 480 };
+    private readonly ComboBox _driveCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 480, DropDownWidth = 680 };
     private readonly Label _driveHint = new() { AutoSize = true, MaximumSize = new Size(640, 0) };
     private readonly CheckedListBox _folderList = new() { CheckOnClick = true, Height = 150, Width = 560, IntegralHeight = false };
     private readonly Label _sizeLabel = new() { AutoSize = true, MaximumSize = new Size(640, 0) };
@@ -38,6 +38,8 @@ internal sealed class MainForm : Form
     private bool _busy;
     private bool _closeWhenDone;
     private bool _copyStarted;
+    private int _scanId;          // lets a slow network scan be ignored once a newer Refresh has started
+    private bool _scanning;       // true while network drives are still being looked for
     private readonly Stopwatch _busyWatch = new();
 
     public MainForm()
@@ -56,10 +58,10 @@ internal sealed class MainForm : Form
         LoadIntoControls();
         WireEvents();
 
-        RefreshDrives();
+        RefreshLocalDrives();
         RefreshStatus();
-        // The space estimate needs the window to exist (it updates the screen when it finishes), so start it once the window is shown.
-        Shown += (_, _) => UpdateSizeEstimate();
+        // The space estimate and the network scan need the window to exist (they update the screen when they finish), so start them once the window is shown.
+        Shown += (_, _) => { UpdateSizeEstimate(); StartNetworkScan(); };
     }
 
     // ---------- layout ----------
@@ -78,13 +80,13 @@ internal sealed class MainForm : Form
 
         var title = new Label
         {
-            Text = "Back up your computer to a USB drive",
+            Text = "Back up your computer to a USB or network drive",
             Font = new Font("Segoe UI", 15f, FontStyle.Bold),
             AutoSize = true
         };
         var privacy = new Label
         {
-            Text = "Your files go only to the drive you plug in. Nothing is sent over the internet.",
+            Text = "Your files go only to the drive you choose: a USB drive, or a drive on your own network. Nothing is sent to the cloud.",
             AutoSize = true,
             ForeColor = SystemColors.GrayText
         };
@@ -119,7 +121,7 @@ internal sealed class MainForm : Form
         // 1. Drive
         var driveBox = Group("1.  Choose your backup drive");
         var refresh = new Button { Text = "Refresh", AutoSize = true };
-        refresh.Click += (_, _) => RefreshDrives();
+        refresh.Click += (_, _) => { RefreshLocalDrives(); StartNetworkScan(); };
         var driveRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
         driveRow.Controls.Add(_driveCombo);
         driveRow.Controls.Add(refresh);
@@ -152,7 +154,7 @@ internal sealed class MainForm : Form
         schedBox.Controls.Add(when);
         schedBox.Controls.Add(new Label
         {
-            Text = "If your computer is off at that time, the backup runs the next time it is on. Keep the drive plugged in.",
+            Text = "If your computer is off at that time, the backup runs the next time it is on. Keep the drive plugged in (or your network drive turned on).",
             AutoSize = true,
             MaximumSize = new Size(600, 0),
             ForeColor = SystemColors.GrayText
@@ -249,12 +251,17 @@ internal sealed class MainForm : Form
         var drive = _driveCombo.SelectedItem as DriveEntry;
         if (drive != null)
         {
-            _settings.DriveSerial = drive.Serial;
+            // A network drive is remembered by its \\server\share path (its serial number means nothing); a USB drive by its serial number.
+            _settings.DriveSerial = drive.IsNetwork ? 0 : drive.Serial;
             _settings.DriveLabel = drive.Label;
+            _settings.NetworkPath = drive.NetworkPath;
         }
         else if (requireDrive)
         {
-            Warn("Please plug in your USB drive, click \"Refresh\", and choose it from the list in step 1.");
+            if (_scanning)
+                Warn("Still looking for network drives. Please wait a few seconds and try again.");
+            else
+                Warn("Please plug in your USB drive (or make sure your network drive is connected), click \"Refresh\", and choose it from the list in step 1.");
             return false;
         }
 
@@ -265,7 +272,7 @@ internal sealed class MainForm : Form
             return false;
         }
 
-        if (drive != null && _settings.Folders.Any(f => f.StartsWith(drive.Root, StringComparison.OrdinalIgnoreCase)))
+        if (drive != null && _settings.Folders.Any(f => drive.Contains(f)))
         {
             Warn("One of the chosen folders is on the backup drive itself. Please remove it from step 2.");
             return false;
@@ -291,8 +298,9 @@ internal sealed class MainForm : Form
 
         _openDriveButton.Click += (_, _) =>
         {
-            var d = _driveCombo.SelectedItem as DriveEntry ?? DriveHelper.FindSavedDrive(_settings);
-            if (d == null) { Warn("The backup drive isn't plugged in."); return; }
+            // A saved network drive is only found through the list: looking for it here could freeze the window while a switched-off NAS times out.
+            var d = _driveCombo.SelectedItem as DriveEntry ?? (_settings.IsNetworkTarget ? null : DriveHelper.FindSavedDrive(_settings));
+            if (d == null) { Warn(_settings.IsNetworkTarget ? "The network drive isn't connected right now." : "The backup drive isn't plugged in."); return; }
             var folder = Path.Combine(d.Root, BackupEngine.RootFolderName);
             OpenInExplorer(Directory.Exists(folder) ? folder : d.Root);
         };
@@ -304,9 +312,9 @@ internal sealed class MainForm : Form
             catch { OpenInExplorer(AppPaths.LogDir); }
         };
         _aboutButton.Click += (_, _) => Info(
-            "BTS SimpleBackup 1.0\n\n" +
+            "BTS SimpleBackup 1.1\n\n" +
             "A free, open-source gift to the community from Bishop Technical Services LLC.\n\n" +
-            "• Copies your files to a drive you own. No cloud, no account, no internet connection.\n" +
+            "• Copies your files to a USB drive or network drive you own. No cloud, no account, no internet connection.\n" +
             "• Never deletes anything from your computer, and never deletes anything from the backup drive.\n" +
             "• Keeps one older copy of any file that changes.\n" +
             "• Use the Uninstall button to remove it completely. Your backup drive is never touched.\n" +
@@ -366,8 +374,11 @@ internal sealed class MainForm : Form
                 RefreshStatus();
                 return;
             }
+            var keepNote = _settings.IsNetworkTarget
+                ? "Just make sure your network drive is turned on and connected at that time. If it can't be reached, you'll get a reminder."
+                : "Just keep the drive plugged in. If it isn't, you'll get a reminder.";
             Info($"All set!\n\nYour computer will back up every {_settings.Day} at {_timePicker.Value:h:mm tt} to \"{DriveName()}\".\n\n" +
-                 "Just keep the drive plugged in. If it isn't, you'll get a reminder.\n\n" +
+                 keepNote + "\n\n" +
                  "Tip: click \"Back up now\" to make your first backup right away." + shortcutNote);
         }
         else
@@ -503,18 +514,72 @@ internal sealed class MainForm : Form
         return $"{h} h {(int)Math.Round(minutes - h * 60)} min";
     }
 
-    private void RefreshDrives()
+    /// <summary>USB and external drives show up at once. Network drives are looked for in the background (see StartNetworkScan).</summary>
+    private void RefreshLocalDrives()
     {
-        var drives = DriveHelper.GetCandidateDrives();
+        _scanId++;   // any network scan still running belongs to the old list
+        var drives = DriveHelper.GetLocalDrives();
         _driveCombo.Items.Clear();
         foreach (var d in drives) _driveCombo.Items.Add(d);
 
-        var saved = DriveHelper.FindSavedDrive(_settings);
-        if (saved != null)
-            _driveCombo.SelectedItem = drives.First(d => d.Root == saved.Root);
-        else if (drives.Count == 1)
-            _driveCombo.SelectedIndex = 0;
+        // A saved network drive is selected later, when the network scan finishes.
+        if (!_settings.IsNetworkTarget)
+        {
+            var saved = DriveHelper.FindSavedDrive(_settings);
+            if (saved != null)
+                _driveCombo.SelectedItem = drives.First(d => d.Root == saved.Root);
+            else if (drives.Count == 1)
+                _driveCombo.SelectedIndex = 0;
+        }
 
+        UpdateDriveHint();
+    }
+
+    /// <summary>
+    /// Adds mapped network drives (a NAS, for example) to the list. A switched-off NAS can take many seconds to answer,
+    /// so this runs in the background and the window stays usable.
+    /// </summary>
+    private void StartNetworkScan()
+    {
+        int scan = ++_scanId;
+        if (!DriveHelper.HasNetworkDrives())
+        {
+            FinishNetworkScan(scan, new List<DriveEntry>());
+            return;
+        }
+
+        _scanning = true;
+        UpdateDriveHint();
+        Task.Run(() => DriveHelper.GetNetworkDrives()).ContinueWith(t =>
+        {
+            var found = t.IsCompletedSuccessfully ? t.Result : new List<DriveEntry>();
+            try { BeginInvoke(() => FinishNetworkScan(scan, found)); }
+            catch (InvalidOperationException) { /* the window was closed meanwhile */ }
+        }, TaskScheduler.Default);
+    }
+
+    private void FinishNetworkScan(int scan, List<DriveEntry> found)
+    {
+        if (scan != _scanId || IsDisposed) return;   // a newer Refresh has started; ignore this old answer
+        _scanning = false;
+
+        foreach (var n in found) _driveCombo.Items.Add(n);
+
+        // Never override a drive the person has already picked while the scan was running.
+        if (_driveCombo.SelectedItem == null)
+        {
+            if (_settings.IsNetworkTarget)
+            {
+                var wanted = _settings.NetworkPath.TrimEnd('\\');
+                var match = found.FirstOrDefault(n => string.Equals(n.NetworkPath, wanted, StringComparison.OrdinalIgnoreCase));
+                if (match != null) _driveCombo.SelectedItem = match;
+            }
+            // Only pick a lone drive for someone who has never chosen one. If a saved USB drive is simply unplugged,
+            // don't quietly swap in some unrelated network share as the destination.
+            bool neverChose = !_settings.IsNetworkTarget && _settings.DriveSerial == 0 && string.IsNullOrWhiteSpace(_settings.DriveLabel);
+            if (_driveCombo.SelectedItem == null && neverChose && _driveCombo.Items.Count == 1)
+                _driveCombo.SelectedIndex = 0;
+        }
         UpdateDriveHint();
     }
 
@@ -522,23 +587,40 @@ internal sealed class MainForm : Form
     {
         if (_driveCombo.Items.Count == 0)
         {
-            _driveHint.ForeColor = Color.Firebrick;
-            _driveHint.Text = "No USB drive found. Plug one in, wait a few seconds, then click Refresh.";
+            if (_scanning)
+            {
+                _driveHint.ForeColor = SystemColors.GrayText;
+                _driveHint.Text = "Looking for network drives...";
+            }
+            else
+            {
+                _driveHint.ForeColor = Color.Firebrick;
+                _driveHint.Text = _settings.IsNetworkTarget
+                    ? $"Your saved network drive \"{_settings.NetworkPath}\" wasn't found. Make sure it is turned on and shows up in File Explorer, then click Refresh."
+                    : "No USB or network drive found. Plug in a USB drive, or make sure your network drive shows up in File Explorer, then click Refresh.";
+            }
         }
         else if (_driveCombo.SelectedItem is DriveEntry d)
         {
-            bool tooSmall = _selectedBytes >= 0 && _selectedBytes > d.TotalBytes;
+            bool tooSmall = _selectedBytes >= 0 && d.TotalBytes > 0 && _selectedBytes > d.TotalBytes;
             _driveHint.ForeColor = tooSmall ? Color.Firebrick : SystemColors.GrayText;
             _driveHint.Text = tooSmall
                 ? "The files you picked are bigger than this drive. Choose a bigger drive or tick fewer folders."
-                : "Tip: a drive with at least twice the space your files use gives you room to grow.";
+                : d.IsNetwork
+                    ? "Your files are copied over your own network. The network drive must be turned on when a backup is due."
+                    : "Tip: a drive with at least twice the space your files use gives you room to grow.";
         }
         else
         {
             _driveHint.ForeColor = SystemColors.GrayText;
-            _driveHint.Text = !string.IsNullOrWhiteSpace(_settings.DriveLabel)
-                ? $"Your saved drive \"{_settings.DriveLabel}\" isn't plugged in. Plug it in and click Refresh."
-                : "Choose the drive from the list.";
+            if (_scanning)
+                _driveHint.Text = "Looking for network drives...";
+            else if (_settings.IsNetworkTarget)
+                _driveHint.Text = $"Your saved network drive \"{_settings.NetworkPath}\" wasn't found. Make sure it is turned on and shows up in File Explorer, then click Refresh.";
+            else if (!string.IsNullOrWhiteSpace(_settings.DriveLabel))
+                _driveHint.Text = $"Your saved drive \"{_settings.DriveLabel}\" isn't plugged in. Plug it in and click Refresh.";
+            else
+                _driveHint.Text = "Choose the drive from the list.";
         }
     }
 
@@ -661,7 +743,8 @@ internal sealed class MainForm : Form
     }
 
     private string DriveName()
-        => string.IsNullOrWhiteSpace(_settings.DriveLabel) ? "your backup drive" : _settings.DriveLabel;
+        => _settings.IsNetworkTarget ? _settings.NetworkPath
+         : string.IsNullOrWhiteSpace(_settings.DriveLabel) ? "your backup drive" : _settings.DriveLabel;
 
     private static void OpenInExplorer(string path)
     {

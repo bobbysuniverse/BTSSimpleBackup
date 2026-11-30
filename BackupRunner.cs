@@ -5,7 +5,8 @@ namespace BTSSimpleBackup;
 /// <summary>Runs one backup at a time (even if a scheduled run and a manual run overlap) and records the outcome.</summary>
 internal static class BackupRunner
 {
-    public static BackupResult Run(Settings settings, Logger log, CancellationToken ct, Action<ProgressInfo>? progress)
+    /// <param name="driveWait">How long to keep looking for a network drive that isn't answering yet (used by the scheduled run, right after sign-in).</param>
+    public static BackupResult Run(Settings settings, Logger log, CancellationToken ct, Action<ProgressInfo>? progress, TimeSpan driveWait = default)
     {
         using var mutex = new Mutex(false, @"Local\BTSSimpleBackup.Engine");
         bool got;
@@ -22,7 +23,7 @@ internal static class BackupRunner
             BackupResult result;
             try
             {
-                var engine = new BackupEngine(settings, log);
+                var engine = new BackupEngine(settings, log) { DriveWait = driveWait };
                 if (progress != null)
                 {
                     var sw = Stopwatch.StartNew();

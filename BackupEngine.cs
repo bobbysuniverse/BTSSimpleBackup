@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -27,6 +28,9 @@ internal sealed class BackupEngine
     /// <summary>Reports which file is being copied and how many bytes of the whole job are done (updates inside big files too).</summary>
     public event Action<ProgressInfo>? Progress;
 
+    /// <summary>How long to keep looking for a network drive that isn't answering yet. Zero means look once.</summary>
+    public TimeSpan DriveWait { get; init; }
+
     private readonly byte[] _buffer = new byte[4 * 1024 * 1024];
 
     public BackupEngine(Settings settings, Logger log)
@@ -55,8 +59,26 @@ internal sealed class BackupEngine
         _log.Info("---- Backup started ----");
 
         var drive = DriveHelper.FindSavedDrive(_settings);
+
+        // After signing in, Windows can take a while to reconnect network drives. A scheduled run is patient about that.
+        if (drive == null && _settings.IsNetworkTarget && DriveWait > TimeSpan.Zero)
+        {
+            _log.Info($"Network drive {_settings.NetworkPath} is not answering yet; waiting up to {DriveWait.TotalSeconds:0} seconds for it.");
+            var waited = Stopwatch.StartNew();
+            while (drive == null && waited.Elapsed < DriveWait)
+            {
+                if (ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(10))) ct.ThrowIfCancellationRequested();
+                drive = DriveHelper.FindSavedDrive(_settings);
+            }
+        }
+
         if (drive == null)
         {
+            if (_settings.IsNetworkTarget)
+            {
+                _log.Warn($"Network drive not reachable: {_settings.NetworkPath}");
+                return new BackupResult(false, $"Can't reach your network drive ({_settings.NetworkPath}). Make sure the network storage is turned on and this computer is connected to your network, then try again.");
+            }
             var name = string.IsNullOrWhiteSpace(_settings.DriveLabel) ? "your backup drive" : $"\"{_settings.DriveLabel}\"";
             _log.Warn("Backup drive not found.");
             return new BackupResult(false, $"Please plug in {name} and try again.");
@@ -91,7 +113,7 @@ internal sealed class BackupEngine
                 _log.Warn($"Folder not found, skipped: {src}");
                 continue;
             }
-            if (src.StartsWith(drive.Root, StringComparison.OrdinalIgnoreCase))
+            if (drive.Contains(src))
             {
                 _log.Warn($"Folder is on the backup drive itself, skipped: {src}");
                 continue;
@@ -136,13 +158,18 @@ internal sealed class BackupEngine
         // Step 2: make sure there is room.
         long needed = jobs.Sum(j => j.Length);
         long free;
-        try { free = new DriveInfo(drive.Root).AvailableFreeSpace; } catch { free = drive.FreeBytes; }
+        try { free = new DriveInfo(drive.Root).AvailableFreeSpace; } catch { free = DriveHelper.TryGetFreeBytes(drive.Root) ?? drive.FreeBytes; }
         _log.Info($"{jobs.Count} file(s) to copy ({FileSize.Bytes(needed)}); {upToDate} already up to date; {FileSize.Bytes(free)} free on drive.");
 
         if (onlineOnly > 0)
             _log.Info($"{onlineOnly} of those file(s) are online-only (OneDrive) and must be downloaded before they can be copied. This can be slow.");
 
-        if (needed + 64L * 1024 * 1024 > free)
+        // Some network storage doesn't report its free space (it says 0). Don't refuse to start because of that;
+        // a really full drive is still caught when a file can't be written.
+        bool spaceUnknown = drive.IsNetwork && free <= 0 && drive.TotalBytes <= 0;
+        if (spaceUnknown) _log.Warn("The network drive doesn't report its free space, so the space check was skipped.");
+
+        if (!spaceUnknown && needed + 64L * 1024 * 1024 > free)
         {
             var msg = $"The backup drive is too full. This backup needs about {FileSize.Bytes(needed)} but only {FileSize.Bytes(free)} is free. " +
                       "Use a bigger drive, or choose fewer folders.";
@@ -179,7 +206,10 @@ internal sealed class BackupEngine
                     if (!Directory.Exists(drive.Root))
                     {
                         _log.Error("The backup drive was removed during the backup.");
-                        return new BackupResult(false, "The backup drive was unplugged before the backup finished. Plug it back in and run the backup again; it will pick up where it left off.", copied, upToDate, failed, bytes);
+                        var lost = drive.IsNetwork
+                            ? "The connection to the network drive was lost before the backup finished. Check that the network storage is on and connected, then run the backup again; it will pick up where it left off."
+                            : "The backup drive was unplugged before the backup finished. Plug it back in and run the backup again; it will pick up where it left off.";
+                        return new BackupResult(false, lost, copied, upToDate, failed, bytes);
                     }
                     _log.Warn($"Could not copy (in use, no permission or unreadable): {job.Source} - {ex.Message}");
                     failed++;

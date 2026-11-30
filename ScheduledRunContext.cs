@@ -9,6 +9,9 @@ internal sealed class ScheduledRunContext : ApplicationContext
     // The schedule also fires at sign-in as a safety net. If a backup succeeded recently, do nothing.
     private static readonly TimeSpan QuietPeriod = TimeSpan.FromDays(5);
 
+    // Right after sign-in, Windows can take a minute or two to reconnect network drives, so a scheduled run waits for them.
+    private static readonly TimeSpan NetworkDriveWait = TimeSpan.FromMinutes(2);
+
     private readonly NotifyIcon? _icon;
     private readonly System.Windows.Forms.Timer? _pollTimer;
     private readonly Task<BackupResult>? _task;
@@ -19,7 +22,7 @@ internal sealed class ScheduledRunContext : ApplicationContext
         var settings = Settings.Load();
 
         bool configured = settings.Folders.Count > 0 &&
-                          (settings.DriveSerial != 0 || !string.IsNullOrWhiteSpace(settings.DriveLabel));
+                          (settings.DriveSerial != 0 || !string.IsNullOrWhiteSpace(settings.DriveLabel) || settings.IsNetworkTarget);
         if (!configured)
         {
             _log.Info("Scheduled run: not set up yet, nothing to do.");
@@ -44,7 +47,7 @@ internal sealed class ScheduledRunContext : ApplicationContext
         _icon.ShowBalloonTip(5000, AppPaths.AppName,
             "Your weekly backup is starting. You can keep using your computer.", ToolTipIcon.Info);
 
-        _task = Task.Run(() => BackupRunner.Run(settings, _log, CancellationToken.None, null));
+        _task = Task.Run(() => BackupRunner.Run(settings, _log, CancellationToken.None, null, NetworkDriveWait));
 
         _pollTimer = new System.Windows.Forms.Timer { Interval = 500 };
         _pollTimer.Tick += OnPoll;
